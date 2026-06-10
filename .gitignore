@@ -1,0 +1,11 @@
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+logs/
+*.log
+config.json
+*.exe
+gui_log_persist.txt
+test_jianguoyun.py
