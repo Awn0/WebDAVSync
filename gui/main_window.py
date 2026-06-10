@@ -159,6 +159,10 @@ class SyncStatusPage(QWidget):
                 self.update_last_sync(dt, action)
             except ValueError:
                 pass
+        # 加载上次同步文件数量
+        last_count = self.config.get_last_sync_file_count()
+        if last_count > 0:
+            self.update_file_count(last_count)
         # 加载持久化的同步历史记录
         history = self.config.get_sync_history()
         for record in reversed(history):
@@ -190,7 +194,7 @@ class SyncStatusPage(QWidget):
         self.conn_card = StatusCard("连接状态", "未连接", "#EF4444")
         self.monitor_card = StatusCard("监控状态", "已停止", "#9CA3AF")
         self.last_sync_card = StatusCard("最后同步", "从未", "#6B7280")
-        self.files_card = StatusCard("已同步文件", "0", "#0078D4")
+        self.files_card = StatusCard("上次同步文件", "0", "#0078D4")
 
         for card in [self.conn_card, self.monitor_card,
                      self.last_sync_card, self.files_card]:
@@ -1635,6 +1639,7 @@ class MainWindow(FluentWindow):
         if record.action in ('manual', 'scheduled') and \
            record.unchanged_count > 0 and record.file_count == 0 and \
            record.status == 'success':
+            self.sync_page.update_file_count(record.file_count)  # 更新为 0
             self.log_page.append_log(
                 f"[{action_label}] ✅ 没有需要更新的内容，{record.unchanged_count}个文件已是最新",
                 "success"

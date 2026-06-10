@@ -431,9 +431,11 @@ class SyncWorker(QThread):
 
             success = self.webdav_client.upload_file(zip_path, remote_zip, retry_count=3)
             if success:
-                synced_files.append(zip_name)
+                # 记录压缩包内的实际文件（而非 zip 文件名本身）
+                for file_path in all_files:
+                    synced_files.append(os.path.basename(file_path))
                 self.progress_percent.emit(100, zip_name)
-                self.progress.emit(f"上传完成: {zip_name}")
+                self.progress.emit(f"上传完成: {zip_name} ({len(all_files)}个文件)")
             else:
                 errors.append(f"上传失败: {zip_name}")
 
@@ -720,6 +722,7 @@ class SyncEngine(QObject):
             self.config._config['last_sync_time'] = \
                 record.end_time.strftime('%Y-%m-%d %H:%M:%S')
             self.config._config['last_sync_action'] = record.action
+            self.config._config['last_sync_file_count'] = record.file_count
 
         # 持久化热力图记录（手动 + 定时同步）
         # 每次同步创建一条汇总记录，而非每个文件一条

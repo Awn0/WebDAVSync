@@ -13,6 +13,7 @@ from qfluentwidgets import (
     InfoBar, InfoBarPosition, BodyLabel, CaptionLabel
 )
 from gui.styles import Colors
+from config_manager import ConfigManager
 
 
 class CloudBrowserDialog(QDialog):
@@ -67,7 +68,14 @@ class CloudBrowserDialog(QDialog):
 
         layout.addLayout(btn_layout)
 
-        self._download_root = os.path.join(os.path.expanduser("~"), "Downloads")
+        # 加载持久化的下载路径（优先上次选择的，其次默认 Downloads）
+        config = ConfigManager()
+        saved_dir = config.get_last_download_dir()
+        if saved_dir and os.path.isdir(saved_dir):
+            self._download_root = saved_dir
+        else:
+            self._download_root = os.path.join(os.path.expanduser("~"), "Downloads")
+        self.download_path_label.setText(f"下载到: {self._download_root}")
         self._items = {}  # path → item
 
         # 加载根目录（捕获异常防止闪退）
@@ -87,6 +95,7 @@ class CloudBrowserDialog(QDialog):
         if path:
             self._download_root = path
             self.download_path_label.setText(f"下载到: {path}")
+            ConfigManager().set_last_download_dir(path)
 
     def _load_root(self):
         self.tree.clear()

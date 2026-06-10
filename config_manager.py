@@ -51,7 +51,8 @@ DEFAULT_CONFIG = {
     "sync_on_change": True,
     "change_debounce_seconds": 300,  # 变更防抖周期（秒），默认5分钟
     "start_minimized": False,
-    "auto_start": False
+    "auto_start": False,
+    "last_download_dir": ""  # 云端浏览上次选择的下载路径
 }
 
 
@@ -379,6 +380,10 @@ class ConfigManager:
         """获取上次同步类型 'manual'|'scheduled'|'auto'，无记录返回 ''"""
         return self._config.get('last_sync_action', '')
 
+    def get_last_sync_file_count(self) -> int:
+        """获取上次同步的文件数量，无记录返回 0"""
+        return self._config.get('last_sync_file_count', 0)
+
     # ============================================================
     # 同步历史记录（持久化到 config.json）
     # ============================================================
@@ -448,6 +453,15 @@ class ConfigManager:
             self._config.setdefault('sync_state', {}).pop(os.path.normpath(directory), None)
         else:
             self._config['sync_state'] = {}
+        self._save()
+
+    def get_last_download_dir(self) -> str:
+        """获取云端浏览上次选择的下载路径"""
+        return self._config.get('last_download_dir', '')
+
+    def set_last_download_dir(self, path: str):
+        """持久化云端浏览选择的下载路径"""
+        self._config['last_download_dir'] = path
         self._save()
 
     @property
