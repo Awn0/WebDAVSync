@@ -101,17 +101,15 @@ class SyncWorker(QThread):
             record.status = 'running'
             self.progress.emit(f"开始同步: {name}")
 
-            # 获取该目录的历史同步状态（仅手动/定时同步检查变更）
-            dir_sync_state = None
-            if self.action in ('manual', 'scheduled'):
-                dir_sync_state = self.sync_state.get(norm_local, {})
+            # 获取该目录的历史同步状态（所有同步类型都做变更检测）
+            dir_sync_state = self.sync_state.get(norm_local, {}) if self.sync_state else {}
 
-            # auto 同步：如果有指定变更文件列表，只上传这些文件
+            # auto 同步：如果有指定变更文件列表，只上传这些文件（不受 compress 限制）
             specific_files = self.changed_files.get(norm_local)
 
             try:
-                if specific_files and self.action == 'auto' and not dir_config.get('compress', False):
-                    # 非压缩 + auto 模式 → 只上传变更的文件
+                if specific_files and self.action == 'auto':
+                    # auto 模式 → 只上传变更的文件
                     synced, errors = self._sync_specific_files(
                         local_path, remote_path, record, specific_files
                     )
@@ -281,11 +279,14 @@ class SyncWorker(QThread):
     def _sync_specific_files(self, local_path: str, remote_path: str,
                              record: SyncRecord, specific_files: set) -> tuple:
         """
-        只上传指定的变更文件（auto 同步专用，非压缩模式）
+        只上传指定的变更文件（auto 同步专用）
         specific_files: set of relative paths
         """
         synced_files = []
         errors = []
+        norm_local = os.path.normpath(local_path)
+        if norm_local not in self._updated_sync_state:
+            self._updated_sync_state[norm_local] = {}
 
         total = len(specific_files)
         self.progress.emit(f"检测到 {total} 个文件变更，开始上传...")
@@ -309,6 +310,9 @@ class SyncWorker(QThread):
                 if self.webdav_client.upload_file(local_file, remote_file, retry_count=3):
                     synced_files.append(rel_path)
                     self.progress.emit(f"✓ 上传成功: {rel_path}")
+                    # 更新 mtime 快照
+                    self._updated_sync_state[norm_local][rel_path] = \
+                        os.path.getmtime(local_file)
                 else:
                     errors.append(f"上传失败: {rel_path}")
             except Exception as e:
@@ -341,8 +345,9 @@ class SyncWorker(QThread):
                 if os.path.isfile(src):
                     rel = os.path.relpath(src, local_path)
                     mtime = os.path.getmtime(src)
+                    # 无论是否匹配，都更新 mtime 快照
+                    self._updated_sync_state[norm_local][rel] = mtime
                     if rel in dir_sync_state and dir_sync_state[rel] == mtime:
-                        self._updated_sync_state[norm_local][rel] = mtime
                         skipped_count += 1
                     else:
                         all_unchanged = False
@@ -353,8 +358,9 @@ class SyncWorker(QThread):
                             sp = os.path.join(root, f)
                             rel = os.path.relpath(sp, local_path)
                             mtime = os.path.getmtime(sp)
+                            # 无论是否匹配，都更新 mtime 快照
+                            self._updated_sync_state[norm_local][rel] = mtime
                             if rel in dir_sync_state and dir_sync_state[rel] == mtime:
-                                self._updated_sync_state[norm_local][rel] = mtime
                                 skipped_count += 1
                             else:
                                 all_unchanged = False
@@ -431,11 +437,9 @@ class SyncWorker(QThread):
 
             success = self.webdav_client.upload_file(zip_path, remote_zip, retry_count=3)
             if success:
-                # 记录压缩包内的实际文件（而非 zip 文件名本身）
-                for file_path in all_files:
-                    synced_files.append(os.path.basename(file_path))
+                synced_files.append(zip_name)
                 self.progress_percent.emit(100, zip_name)
-                self.progress.emit(f"上传完成: {zip_name} ({len(all_files)}个文件)")
+                self.progress.emit(f"上传完成: {zip_name}")
             else:
                 errors.append(f"上传失败: {zip_name}")
 
@@ -499,9 +503,6 @@ class SyncEngine(QObject):
 
         # 设置监控回调
         self.monitor.set_change_callback(self._on_file_change)
-
-        # 注册配置保存回调 → 防抖延迟同步到云端（避免阻塞主线程）
-        ConfigManager.on_save(self._schedule_cloud_sync)
 
         # 启动时恢复待处理变更（防止防抖窗口内重启丢失）
         QTimer.singleShot(2000, self._restore_pending_changes)
@@ -657,10 +658,11 @@ class SyncEngine(QObject):
         self.sync_started.emit(f"[{action_label}] 开始同步...")
         self._last_sync_time = datetime.now()
 
-        # 手动/定时同步时，加载 mtime 快照用于变更检测
-        sync_state = None
-        if action in ('manual', 'scheduled'):
-            sync_state = self.config.get_sync_state()
+        # 启动本次同步的本地累加器（不写入 config，无变更时不覆盖上次有效值）
+        self._session_file_count = 0
+
+        # 加载 mtime 快照用于变更检测（所有同步类型）
+        sync_state = self.config.get_sync_state()
 
         self._current_worker = SyncWorker(
             webdav_client=self.webdav_client,
@@ -722,7 +724,10 @@ class SyncEngine(QObject):
             self.config._config['last_sync_time'] = \
                 record.end_time.strftime('%Y-%m-%d %H:%M:%S')
             self.config._config['last_sync_action'] = record.action
-            self.config._config['last_sync_file_count'] = record.file_count
+            # 累加到会话计数器，只有 >0 时才更新持久化值（避免无变更时覆盖上次有效计数）
+            self._session_file_count += record.file_count
+            if self._session_file_count > 0:
+                self.config._config['last_sync_file_count'] = self._session_file_count
 
         # 持久化热力图记录（手动 + 定时同步）
         # 每次同步创建一条汇总记录，而非每个文件一条
@@ -770,16 +775,15 @@ class SyncEngine(QObject):
         if not self._syncing_config:
             self._cloud_sync_timer.start()
 
-    def _sync_config_to_cloud(self):
-        """配置变更时自动备份到云端，返回 True/False 表示是否成功"""
+    def _sync_config_to_cloud(self, force: bool = False) -> bool:
+        """备份配置到云端。force=True 跳过门控（手动/退出时使用）"""
         if self._syncing_config:
             return False
         webdav_cfg = self.config.get_webdav_config()
         if not webdav_cfg.get('url'):
             return False
 
-        # 防止误覆盖：目录为空且无其他设备数据时跳过（避免覆盖有效备份）
-        if not self.config.has_significant_data():
+        if not force and not self.config.has_significant_data():
             return False
 
         try:
@@ -793,6 +797,32 @@ class SyncEngine(QObject):
         except Exception as e:
             logger.warning(f"配置云端备份异常: {e}")
             return False
+        finally:
+            self._syncing_config = False
+
+    def sync_config_to_cloud(self) -> bool:
+        """公开接口：手动上传配置到云端（退出/手动备份时调用，跳过门控）"""
+        return self._sync_config_to_cloud(force=True)
+
+    def pull_config_from_cloud(self) -> bool:
+        """启动时从云端静默拉取配置（不弹 InfoBar，静默失败）"""
+        webdav_cfg = self.config.get_webdav_config()
+        if not webdav_cfg.get('url'):
+            return False
+
+        self._load_webdav_config()
+        json_str = self.webdav_client.download_config_json()
+        if json_str is None:
+            logger.debug("启动拉取：云端无配置备份，跳过")
+            return False
+
+        self._syncing_config = True
+        try:
+            ok = self.config.import_json(json_str)
+            if ok:
+                self._load_webdav_config()
+                logger.info("启动拉取：已从云端同步配置")
+            return ok
         finally:
             self._syncing_config = False
 

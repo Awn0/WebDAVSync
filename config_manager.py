@@ -141,15 +141,18 @@ class ConfigManager:
         self._save()
 
     def has_significant_data(self) -> bool:
-        """当前配置是否有实质数据需要备份（监控目录 / 其他设备数据 / 热力图记录）"""
+        """当前配置是否有实质数据需要备份（监控目录 / 其他设备数据 / 热力图记录 / 同步记录）"""
         if self._config.get('watch_dirs'):
             return True
         devices = self._config.get('devices', {})
         for dev_id, dev_data in devices.items():
             if dev_id != self._device_id and dev_data.get('watch_dirs'):
                 return True
-        # 即使没有监控目录，热力图记录也是重要数据，需要备份
         if self._config.get('heatmap_records'):
+            return True
+        if self._config.get('last_sync_time'):
+            return True
+        if self._config.get('last_sync_file_count', 0) > 0:
             return True
         return False
 

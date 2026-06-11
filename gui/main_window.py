@@ -732,7 +732,7 @@ class WebDAVSettingsPage(QWidget):
             detail += f"\n定时同步: {', '.join(times)}"
         detail += "\n云端路径: /WebDAVSyncSettings/config.json"
 
-        ok = self.engine._sync_config_to_cloud()
+        ok = self.engine.sync_config_to_cloud()
         if ok:
             InfoBar.success(
                 title="备份成功",
@@ -884,6 +884,9 @@ class WatchDirPage(QWidget):
         self.dir_table.verticalHeader().setVisible(False)
         self.dir_table.setMinimumHeight(200)
         self.dir_table.setAlternatingRowColors(True)
+        # 右键菜单
+        self.dir_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.dir_table.customContextMenuRequested.connect(self._on_dir_context_menu)
         list_layout.addWidget(self.dir_table)
 
         list_card.view.layout().addWidget(list_container)
@@ -1164,6 +1167,40 @@ class WatchDirPage(QWidget):
             parent=self.window()
         )
 
+    def _on_dir_context_menu(self, pos):
+        """右键菜单：复制配置的各路径/名称/备注"""
+        row = self.dir_table.rowAt(pos.y())
+        if row < 0:
+            return
+
+        name = self.dir_table.item(row, 0).text() if self.dir_table.item(row, 0) else ""
+        local = self.dir_table.item(row, 1).text() if self.dir_table.item(row, 1) else ""
+        remote = self.dir_table.item(row, 2).text() if self.dir_table.item(row, 2) else ""
+        remark_item = self.dir_table.item(row, 4)
+        remark = ""
+        if remark_item:
+            remark = remark_item.toolTip() or remark_item.text()
+
+        menu = QMenu(self)
+        title = menu.addAction(f"📁 {name}" if name else "📁 监控目录")
+        title.setEnabled(False)
+        menu.addSeparator()
+
+        copy_name = menu.addAction("📋 复制名称")
+        copy_name.triggered.connect(lambda _checked, v=name: QApplication.clipboard().setText(v))
+
+        copy_local = menu.addAction("📋 复制本地路径")
+        copy_local.triggered.connect(lambda _checked, v=local: QApplication.clipboard().setText(v))
+
+        copy_remote = menu.addAction("📋 复制远程路径")
+        copy_remote.triggered.connect(lambda _checked, v=remote: QApplication.clipboard().setText(v))
+
+        if remark:
+            copy_remark = menu.addAction("📋 复制备注")
+            copy_remark.triggered.connect(lambda _checked, v=remark: QApplication.clipboard().setText(v))
+
+        menu.exec(self.dir_table.viewport().mapToGlobal(pos))
+
     def _refresh_list(self):
         dirs = self.config.get_watch_dirs()
         self.dir_table.setRowCount(len(dirs))
@@ -1436,6 +1473,9 @@ class MainWindow(FluentWindow):
         if self.config.is_monitoring_enabled():
             QTimer.singleShot(1500, self._auto_start_monitoring)
 
+        # 启动时从云端拉取配置（延迟 3s，等 WebDAV 连接测试完成）
+        QTimer.singleShot(3000, self._pull_config_on_startup)
+
     def _setup_window(self):
         self.setWindowTitle("WebDAV Sync")
         self.setMinimumSize(960, 680)
@@ -1639,13 +1679,14 @@ class MainWindow(FluentWindow):
         if record.action in ('manual', 'scheduled') and \
            record.unchanged_count > 0 and record.file_count == 0 and \
            record.status == 'success':
-            self.sync_page.update_file_count(record.file_count)  # 更新为 0
+            self.sync_page.update_file_count(self.config.get_last_sync_file_count())
+            dir_name = record.dir_name or os.path.basename(record.local_path)
             self.log_page.append_log(
-                f"[{action_label}] ✅ 没有需要更新的内容，{record.unchanged_count}个文件已是最新",
+                f"[{action_label}] ✅ {dir_name}: 没有需要更新的内容，{record.unchanged_count}个文件已是最新",
                 "success"
             )
             InfoBar.info(
-                title="无需更新",
+                title=f"无需更新 — {dir_name}",
                 content=f"所有文件已是最新（{record.unchanged_count}个文件未变更）",
                 orient=Qt.Orientation.Horizontal, isClosable=True,
                 position=InfoBarPosition.TOP, duration=3000,
@@ -1654,7 +1695,7 @@ class MainWindow(FluentWindow):
             QTimer.singleShot(2000, self.sync_page.hide_progress)
             return
 
-        self.sync_page.update_file_count(record.file_count)
+        self.sync_page.update_file_count(self.config.get_last_sync_file_count())
 
         # 更新热力图数据（手动 + 定时同步）
         if record.action in ('manual', 'scheduled') and record.end_time and record.file_count > 0:
@@ -1668,12 +1709,13 @@ class MainWindow(FluentWindow):
             self.sync_page.update_heatmap(changes)
 
         if record.status == 'success':
+            dir_name = record.dir_name or os.path.basename(record.local_path)
             self.log_page.append_log(
-                f"[{action_label}] 同步完成: {record.file_count}个文件, 耗时{record.duration:.1f}秒",
+                f"[{action_label}] {dir_name}: 同步完成 {record.file_count}个文件, 耗时{record.duration:.1f}秒",
                 "success"
             )
             InfoBar.success(
-                title="同步完成",
+                title=f"同步完成 — {dir_name}",
                 content=f"{record.file_count} 个文件已同步",
                 orient=Qt.Orientation.Horizontal, isClosable=True,
                 position=InfoBarPosition.TOP, duration=3000,
@@ -1764,6 +1806,9 @@ class MainWindow(FluentWindow):
             self.log_page._save_persisted_log()
         except Exception:
             pass
+
+        # 退出前上传配置到云端
+        self.engine.sync_config_to_cloud()
         
         # 如果正在同步，等待同步完成（最多等待5秒）
         if self.engine.is_syncing():
@@ -1796,6 +1841,12 @@ class MainWindow(FluentWindow):
         else:
             self._quit_app()
             event.accept()
+
+    def _pull_config_on_startup(self):
+        """启动时从云端静默拉取配置"""
+        ok = self.engine.pull_config_from_cloud()
+        if ok:
+            self.watch_page._refresh_list()
 
     @staticmethod
     def _create_default_icon() -> QPixmap:
